@@ -14,7 +14,7 @@ from firebase_admin import credentials, db
 
 
 # --------------------------------------------------
-# FLASK APP + CORS CONFIGURATION
+# FLASK APP + CORS
 # --------------------------------------------------
 
 app = Flask(__name__)
@@ -25,10 +25,7 @@ CORS(
         r"/api/*": {
             "origins": "*",
             "methods": ["GET", "POST", "OPTIONS"],
-            "allow_headers": [
-                "Content-Type",
-                "Authorization"
-            ]
+            "allow_headers": ["Content-Type", "Authorization"]
         }
     }
 )
@@ -46,6 +43,7 @@ FIREBASE_DATABASE_URL = (
 )
 
 AANVORA_USERS_NODE = "annvora_signup"
+AANVORA_SELLERS_NODE = "annvora_seller"
 
 PBKDF2_ITERATIONS = 310000
 
@@ -82,25 +80,50 @@ def initialize_firebase():
 
     firebase_admin.initialize_app(
         credential,
-        {
-            "databaseURL": FIREBASE_DATABASE_URL
-        },
+        {"databaseURL": FIREBASE_DATABASE_URL},
         name="annvora_backend"
     )
 
 
-def aanvora_users_ref():
+def firebase_app():
 
     initialize_firebase()
 
-    firebase_app = firebase_admin.get_app(
-        "annvora_backend"
-    )
+    return firebase_admin.get_app("annvora_backend")
+
+
+def aanvora_users_ref():
 
     return db.reference(
         AANVORA_USERS_NODE,
-        app=firebase_app
+        app=firebase_app()
     )
+
+
+def aanvora_sellers_ref():
+
+    return db.reference(
+        AANVORA_SELLERS_NODE,
+        app=firebase_app()
+    )
+
+
+def find_account(mobile):
+
+    user = aanvora_users_ref().child(mobile).get()
+    seller = aanvora_sellers_ref().child(mobile).get()
+
+    # If duplicate records exist, do not guess which account to use.
+    if isinstance(user, dict) and isinstance(seller, dict):
+        return None, None, "duplicate"
+
+    if isinstance(user, dict):
+        return user, aanvora_users_ref().child(mobile), "user"
+
+    if isinstance(seller, dict):
+        return seller, aanvora_sellers_ref().child(mobile), "seller"
+
+    return None, None, None
 
 
 # --------------------------------------------------
@@ -133,11 +156,7 @@ def get_request_data():
 
 def normalize_mobile(value):
 
-    mobile = re.sub(
-        r"\D",
-        "",
-        str(value or "")
-    )
+    mobile = re.sub(r"\D", "", str(value or ""))
 
     if not 10 <= len(mobile) <= 15:
         return None
@@ -184,14 +203,15 @@ def health():
             "app": APP_NAME,
             "message": "AANVORA Firebase connection initialized",
             "database": "TRIPRIDE Firebase project",
-            "node": AANVORA_USERS_NODE
+            "nodes": [
+                AANVORA_USERS_NODE,
+                AANVORA_SELLERS_NODE
+            ]
         }), 200
 
     except Exception:
 
-        app.logger.exception(
-            "AANVORA health check failed"
-        )
+        app.logger.exception("AANVORA health check failed")
 
         return error_response(
             "AANVORA Firebase connection failed",
@@ -214,7 +234,7 @@ def test():
 
 
 # --------------------------------------------------
-# CHECK EXISTING AANVORA ACCOUNT
+# CHECK EXISTING ACCOUNT
 # --------------------------------------------------
 
 @app.route("/api/check-user", methods=["POST"])
@@ -225,38 +245,31 @@ def check_user():
         data = get_request_data()
 
         if data is None:
-            return error_response(
-                "Invalid request",
-                400
-            )
+            return error_response("Invalid request", 400)
 
-        mobile = normalize_mobile(
-            data.get("mobile")
-        )
+        mobile = normalize_mobile(data.get("mobile"))
 
         if not mobile:
-            return error_response(
-                "Invalid mobile number",
-                400
-            )
+            return error_response("Invalid mobile number", 400)
 
-        user = (
-            aanvora_users_ref()
-            .child(mobile)
-            .get()
-        )
+        user, _, account_type = find_account(mobile)
+
+        if account_type == "duplicate":
+            return error_response(
+                "Account records need support verification",
+                409
+            )
 
         return jsonify({
             "success": True,
             "app": APP_NAME,
-            "exists": user is not None
+            "exists": user is not None,
+            "accountType": account_type
         }), 200
 
     except Exception:
 
-        app.logger.exception(
-            "AANVORA account check failed"
-        )
+        app.logger.exception("AANVORA account check failed")
 
         return error_response(
             "Unable to check AANVORA account",
@@ -265,7 +278,7 @@ def check_user():
 
 
 # --------------------------------------------------
-# AANVORA SIGNUP
+# SIGNUP - USER OR SELLER
 # --------------------------------------------------
 
 @app.route("/api/signup", methods=["POST"])
@@ -276,42 +289,26 @@ def signup():
         data = get_request_data()
 
         if data is None:
-            return error_response(
-                "Invalid request",
-                400
-            )
+            return error_response("Invalid request", 400)
 
-        mobile = normalize_mobile(
-            data.get("mobile")
-        )
+        mobile = normalize_mobile(data.get("mobile"))
 
-        name = str(
-            data.get("name") or ""
-        ).strip()
-
-        city = str(
-            data.get("city") or ""
-        ).strip()
-
+        name = str(data.get("name") or "").strip()
+        city = str(data.get("city") or "").strip()
         password = data.get("password")
 
+        account_type = str(
+            data.get("accountType") or "user"
+        ).strip().lower()
+
         if not mobile:
-            return error_response(
-                "Invalid mobile number",
-                400
-            )
+            return error_response("Invalid mobile number", 400)
 
         if not name or len(name) > 100:
-            return error_response(
-                "Enter a valid full name",
-                400
-            )
+            return error_response("Enter a valid full name", 400)
 
         if len(city) > 100:
-            return error_response(
-                "City name is too long",
-                400
-            )
+            return error_response("City name is too long", 400)
 
         if (
             not isinstance(password, str)
@@ -323,14 +320,22 @@ def signup():
                 400
             )
 
-        user_ref = (
-            aanvora_users_ref()
-            .child(mobile)
+        if account_type not in ("user", "seller"):
+            return error_response(
+                "Invalid account type",
+                400
+            )
+
+        # Check BOTH nodes to prevent duplicate mobile accounts.
+        existing_user = (
+            aanvora_users_ref().child(mobile).get()
         )
 
-        # Prevent duplicate accounts.
-        if user_ref.get() is not None:
+        existing_seller = (
+            aanvora_sellers_ref().child(mobile).get()
+        )
 
+        if existing_user is not None or existing_seller is not None:
             return error_response(
                 "Mobile number already registered in AANVORA",
                 409
@@ -338,46 +343,43 @@ def signup():
 
         salt = secrets.token_hex(16)
 
-        password_hash = hash_password(
-            password,
-            salt
-        )
+        password_hash = hash_password(password, salt)
 
-        user_ref.set({
+        # Select the correct Firebase node.
+        if account_type == "seller":
+            account_ref = aanvora_sellers_ref().child(mobile)
+        else:
+            account_ref = aanvora_users_ref().child(mobile)
+
+        account_ref.set({
 
             "app": APP_NAME,
-
+            "accountType": account_type,
             "name": name,
-
             "mobile": mobile,
-
             "city": city,
-
             "passwordSalt": salt,
-
             "passwordHash": password_hash,
-
-            "createdAt": {
-                ".sv": "timestamp"
-            }
+            "createdAt": {".sv": "timestamp"}
 
         })
 
         return jsonify({
 
             "success": True,
-
             "app": APP_NAME,
-
-            "message": "AANVORA account created successfully"
+            "message": (
+                "AANVORA seller account created successfully"
+                if account_type == "seller"
+                else "AANVORA account created successfully"
+            ),
+            "accountType": account_type
 
         }), 201
 
     except Exception:
 
-        app.logger.exception(
-            "AANVORA signup failed"
-        )
+        app.logger.exception("AANVORA signup failed")
 
         return error_response(
             "AANVORA signup failed. Please try again.",
@@ -386,7 +388,7 @@ def signup():
 
 
 # --------------------------------------------------
-# AANVORA LOGIN
+# LOGIN - USER OR SELLER
 # --------------------------------------------------
 
 @app.route("/api/login", methods=["POST"])
@@ -397,15 +399,9 @@ def login():
         data = get_request_data()
 
         if data is None:
-            return error_response(
-                "Invalid request",
-                400
-            )
+            return error_response("Invalid request", 400)
 
-        mobile = normalize_mobile(
-            data.get("mobile")
-        )
-
+        mobile = normalize_mobile(data.get("mobile"))
         password = data.get("password")
 
         if (
@@ -418,73 +414,63 @@ def login():
                 401
             )
 
-        user = (
-            aanvora_users_ref()
-            .child(mobile)
-            .get()
-        )
+        user, _, account_type = find_account(mobile)
+
+        if account_type == "duplicate":
+            return error_response(
+                "Account records need support verification",
+                409
+            )
 
         if not isinstance(user, dict):
-
             return error_response(
                 "Invalid mobile number or password",
                 401
             )
 
         salt = user.get("passwordSalt")
-
         stored_hash = user.get("passwordHash")
 
         if (
             not isinstance(salt, str)
             or not isinstance(stored_hash, str)
         ):
-
             return error_response(
                 "Invalid mobile number or password",
                 401
             )
 
-        entered_hash = hash_password(
-            password,
-            salt
+        entered_hash = hash_password(password, salt)
+
+        if not hmac.compare_digest(entered_hash, stored_hash):
+            return error_response(
+                "Invalid mobile number or password",
+                401
+            )
+
+        # Older accounts in annvora_signup are treated as users.
+        account_type = (
+            user.get("accountType") or account_type or "user"
         )
-
-        if not hmac.compare_digest(
-            entered_hash,
-            stored_hash
-        ):
-
-            return error_response(
-                "Invalid mobile number or password",
-                401
-            )
 
         return jsonify({
 
             "success": True,
-
             "app": APP_NAME,
-
             "message": "AANVORA login successful",
 
             "user": {
-
                 "name": user.get("name", ""),
-
-                "mobile": user.get("mobile", ""),
-
-                "city": user.get("city", "")
-
+                "mobile": user.get("mobile", mobile),
+                "city": user.get("city", ""),
+                "accountType": account_type
             }
 
         }), 200
 
     except Exception:
 
-        app.logger.exception(
-            "AANVORA login failed"
-        )
+        app.logger.exception("AANVORA login failed")
 
         return error_response(
             "AANVORA login failed. Please try again.",
@@ -504,24 +490,14 @@ def reset_password():
         data = get_request_data()
 
         if data is None:
-            return error_response(
-                "Invalid request",
-                400
-            )
+            return error_response("Invalid request", 400)
 
-        mobile = normalize_mobile(
-            data.get("mobile")
-        )
-
+        mobile = normalize_mobile(data.get("mobile"))
         otp = data.get("otp")
-
         password = data.get("password")
 
         if not mobile:
-            return error_response(
-                "Invalid mobile number",
-                400
-            )
+            return error_response("Invalid mobile number", 400)
 
         if (
             not isinstance(otp, str)
@@ -542,80 +518,59 @@ def reset_password():
                 400
             )
 
-        # Temporary testing OTP.
-        # Configure this value in Vercel environment variables.
-        expected_otp = os.environ.get(
-            "AANVORA_TEST_OTP"
-        )
+        # Temporary testing OTP only.
+        expected_otp = os.environ.get("AANVORA_TEST_OTP")
 
         if not expected_otp:
-
             return error_response(
                 "Password reset OTP service is not configured",
                 503
             )
 
-        if not hmac.compare_digest(
-            otp,
-            expected_otp
-        ):
+        if not hmac.compare_digest(otp, expected_otp):
+            return error_response("Invalid OTP", 400)
 
+        user, account_ref, account_type = find_account(mobile)
+
+        if account_type == "duplicate":
             return error_response(
-                "Invalid OTP",
-                400
+                "Account records need support verification",
+                409
             )
 
-        user_ref = (
-            aanvora_users_ref()
-            .child(mobile)
-        )
-
-        user = user_ref.get()
-
-        if not isinstance(user, dict):
-
+        if not isinstance(user, dict) or account_ref is None:
             return error_response(
                 "AANVORA account not found",
                 404
             )
 
-        # Generate a fresh random salt.
         new_salt = secrets.token_hex(16)
 
-        # Use the same hashing algorithm as signup/login.
         new_password_hash = hash_password(
             password,
             new_salt
         )
 
-        # Update only password-related fields.
-        user_ref.update({
+        account_ref.update({
 
             "passwordSalt": new_salt,
-
             "passwordHash": new_password_hash,
-
-            "updatedAt": {
-                ".sv": "timestamp"
-            }
+            "updatedAt": {".sv": "timestamp"}
 
         })
 
         return jsonify({
 
             "success": True,
-
             "app": APP_NAME,
-
-            "message": "AANVORA password reset successfully"
+            "message": "AANVORA password reset successfully",
+            "accountType": account_type
 
         }), 200
 
     except Exception:
 
-        app.logger.exception(
-            "AANVORA password reset failed"
-        )
+        app.logger.exception("AANVORA password reset failed")
 
         return error_response(
             "Password reset failed. Please try again.",
