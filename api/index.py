@@ -1,4 +1,3 @@
-
 import os
 import json
 import re
@@ -6,178 +5,83 @@ import hashlib
 import secrets
 import hmac
 import uuid
+import base64
 from urllib.parse import urlparse
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-
 import firebase_admin
 from firebase_admin import credentials, db
 
-
-# ==================================================
-# FLASK + CORS
-# ==================================================
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except Exception:  # Bank endpoints fail closed if cryptography is not installed.
+    Fernet = None
+    InvalidToken = Exception
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
-
-CORS(
-    app,
-    resources={
-        r"/api/*": {
-            "origins": "*",
-            "methods": ["GET", "POST", "OPTIONS"],
-            "allow_headers": ["Content-Type", "Authorization"],
-        }
-    },
-)
-
-
-# ==================================================
-# CONFIGURATION
-# ==================================================
+CORS(app, resources={r"/api/*": {"origins": "*", "methods": ["GET", "POST", "OPTIONS"], "allow_headers": ["Content-Type", "Authorization"]}})
 
 APP_NAME = "AANVORA"
-
-FIREBASE_DATABASE_URL = (
-    "https://tripmate-74df9-default-rtdb."
-    "asia-southeast1.firebasedatabase.app"
-)
-
-AANVORA_USERS_NODE = "annvora_signup"
-AANVORA_SELLERS_NODE = "annvora_seller"
-AANVORA_ORDERS_NODE = "annvora_orders"
-AANVORA_PAYMENTS_NODE = "annvora_payments"
-
+FIREBASE_DATABASE_URL = "https://tripmate-74df9-default-rtdb.asia-southeast1.firebasedatabase.app"
+USERS_NODE = "annvora_signup"
+SELLERS_NODE = "annvora_seller"
+ORDERS_NODE = "annvora_orders"
+PAYMENTS_NODE = "annvora_payments"
 PBKDF2_ITERATIONS = 310000
 MAX_CROPS_PER_SELLER = 50
 
-
-# ==================================================
-# FIREBASE
-# ==================================================
-
+# ---------------- Firebase ----------------
 def initialize_firebase():
     try:
         firebase_admin.get_app("annvora_backend")
         return
     except ValueError:
         pass
-
-    service_account_json = os.environ.get(
-        "FIREBASE_SERVICE_ACCOUNT"
-    )
-
-    if not service_account_json:
-        raise RuntimeError(
-            "AANVORA Firebase credentials not configured"
-        )
-
-    service_account_info = json.loads(service_account_json)
-
-    credential = credentials.Certificate(
-        service_account_info
-    )
-
-    firebase_admin.initialize_app(
-        credential,
-        {"databaseURL": FIREBASE_DATABASE_URL},
-        name="annvora_backend",
-    )
-
-
-def firebase_app():
-    initialize_firebase()
-    return firebase_admin.get_app("annvora_backend")
+    raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT")
+    if not raw:
+        raise RuntimeError("FIREBASE_SERVICE_ACCOUNT is not configured")
+    info = json.loads(raw)
+    firebase_admin.initialize_app(credentials.Certificate(info), {"databaseURL": FIREBASE_DATABASE_URL}, name="annvora_backend")
 
 
 def ref(node):
-    return db.reference(node, app=firebase_app())
+    initialize_firebase()
+    return db.reference(node, app=firebase_admin.get_app("annvora_backend"))
 
 
-def users_ref():
-    return ref(AANVORA_USERS_NODE)
+def users_ref(): return ref(USERS_NODE)
+def sellers_ref(): return ref(SELLERS_NODE)
+def orders_ref(): return ref(ORDERS_NODE)
+def payments_ref(): return ref(PAYMENTS_NODE)
+
+# ---------------- Common helpers ----------------
+def timestamp(): return {".sv": "timestamp"}
 
 
-def sellers_ref():
-    return ref(AANVORA_SELLERS_NODE)
+def response_error(message, status):
+    return jsonify({"success": False, "app": APP_NAME, "message": message}), status
 
 
-def orders_ref():
-    return ref(AANVORA_ORDERS_NODE)
+def body():
+    value = request.get_json(silent=True)
+    return value if isinstance(value, dict) else None
 
 
-def payments_ref():
-    return ref(AANVORA_PAYMENTS_NODE)
-
-
-# ==================================================
-# PASSWORD SECURITY
-# ==================================================
-
-def hash_password(password, salt):
-    return hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        salt.encode("utf-8"),
-        PBKDF2_ITERATIONS,
-    ).hex()
-
-
-def verify_password(account, password):
-    salt = account.get("passwordSalt")
-    stored_hash = account.get("passwordHash")
-
-    if not isinstance(salt, str):
-        return False
-
-    if not isinstance(stored_hash, str):
-        return False
-
-    entered_hash = hash_password(password, salt)
-
-    return hmac.compare_digest(
-        entered_hash,
-        stored_hash,
-    )
-
-
-# ==================================================
-# COMMON HELPERS
-# ==================================================
-
-def get_request_data():
-    data = request.get_json(silent=True)
-
-    return data if isinstance(data, dict) else None
+def clean_text(value, limit=500):
+    return value.strip()[:limit] if isinstance(value, str) else ""
 
 
 def normalize_mobile(value):
     mobile = re.sub(r"\D", "", str(value or ""))
-
-    if not 10 <= len(mobile) <= 15:
-        return None
-
-    return mobile
+    return mobile if 10 <= len(mobile) <= 15 else None
 
 
-def clean_text(value, max_length=500):
-    if not isinstance(value, str):
-        return ""
-
-    return value.strip()[:max_length]
-
-
-def valid_positive_number(value):
+def positive_number(value):
     try:
-        number = float(value)
-
-        if number <= 0 or number > 100000000:
-            return None
-
-        return number
-
+        n = float(value)
+        return n if 0 < n <= 100000000 else None
     except (TypeError, ValueError):
         return None
 
@@ -185,1407 +89,410 @@ def valid_positive_number(value):
 def valid_https_url(value):
     if value in (None, ""):
         return True
-
     if not isinstance(value, str) or len(value) > 2048:
         return False
-
     parsed = urlparse(value)
-
-    return (
-        parsed.scheme == "https"
-        and bool(parsed.netloc)
-    )
+    return parsed.scheme == "https" and bool(parsed.netloc)
 
 
-def error_response(message, status):
-    return jsonify({
-        "success": False,
-        "app": APP_NAME,
-        "message": message,
-    }), status
+def hash_password(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), PBKDF2_ITERATIONS).hex()
+
+
+def verify_password(account, password):
+    salt, saved = account.get("passwordSalt"), account.get("passwordHash")
+    if not isinstance(salt, str) or not isinstance(saved, str):
+        return False
+    return hmac.compare_digest(hash_password(password, salt), saved)
 
 
 def find_account(mobile):
-    user_ref = users_ref().child(mobile)
-    seller_ref = sellers_ref().child(mobile)
-
-    user = user_ref.get()
-    seller = seller_ref.get()
-
-    if isinstance(user, dict) and isinstance(seller, dict):
-        return None, None, "duplicate"
-
-    if isinstance(user, dict):
-        return user, user_ref, "user"
-
-    if isinstance(seller, dict):
-        return seller, seller_ref, "seller"
-
+    uref, sref = users_ref().child(mobile), sellers_ref().child(mobile)
+    user, seller = uref.get(), sref.get()
+    if isinstance(user, dict) and isinstance(seller, dict): return None, None, "duplicate"
+    if isinstance(user, dict): return user, uref, "user"
+    if isinstance(seller, dict): return seller, sref, "seller"
     return None, None, None
 
 
-def authenticate_seller(data):
-    if not isinstance(data, dict):
-        return None, None, error_response(
-            "Invalid request",
-            400,
-        )
-
-    mobile = normalize_mobile(data.get("mobile"))
+def credentials_from_request(data=None):
+    data = data or {}
+    mobile = data.get("mobile")
     password = data.get("password")
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+            mobile, password = decoded.split(":", 1)
+        except Exception:
+            pass
+    if not mobile:
+        mobile = request.args.get("mobile")
+    if not password:
+        password = request.args.get("password")
+    return normalize_mobile(mobile), password
 
-    if (
-        not mobile
-        or not isinstance(password, str)
-        or len(password) > 128
-    ):
-        return None, None, error_response(
-            "Invalid login details",
-            401,
-        )
 
+def authenticate_seller(data=None):
+    mobile, password = credentials_from_request(data)
+    if not mobile or not isinstance(password, str) or len(password) > 128:
+        return None, None, response_error("Invalid login details", 401)
     seller_ref = sellers_ref().child(mobile)
     seller = seller_ref.get()
-
     if not isinstance(seller, dict):
-        return None, None, error_response(
-            "Seller account not found",
-            404,
-        )
-
+        return None, None, response_error("Seller account not found", 404)
     if not verify_password(seller, password):
-        return None, None, error_response(
-            "Invalid login details",
-            401,
-        )
-
+        return None, None, response_error("Invalid login details", 401)
     return seller, seller_ref, None
 
 
-def get_seller_query_data():
-    return {
-        "mobile": request.args.get("mobile"),
-        "password": request.args.get("password"),
-    }
+def seller_query_data():
+    return {"mobile": request.args.get("mobile"), "password": request.args.get("password")}
 
 
-def timestamp():
-    return {".sv": "timestamp"}
+def bank_cipher():
+    if Fernet is None:
+        raise RuntimeError("Install cryptography package to enable encrypted bank storage")
+    key = os.environ.get("BANK_ENCRYPTION_KEY", "").strip()
+    if not key:
+        raise RuntimeError("BANK_ENCRYPTION_KEY is not configured")
+    try:
+        return Fernet(key.encode())
+    except Exception as exc:
+        raise RuntimeError("BANK_ENCRYPTION_KEY is invalid") from exc
 
-
-# ==================================================
-# HOME
-# ==================================================
-
-@app.route("/", methods=["GET"])
+# ---------------- Basic endpoints ----------------
+@app.get("/")
 def home():
-    return jsonify({
-        "success": True,
-        "app": APP_NAME,
-        "message": "AANVORA Backend is running",
-    }), 200
+    return jsonify({"success": True, "app": APP_NAME, "message": "AANVORA Backend is running"})
 
 
-# ==================================================
-# HEALTH
-# ==================================================
-
-@app.route("/api/health", methods=["GET"])
+@app.get("/api/health")
 def health():
     try:
         initialize_firebase()
-
-        return jsonify({
-            "success": True,
-            "app": APP_NAME,
-            "message": "Firebase connection initialized",
-            "nodes": [
-                AANVORA_USERS_NODE,
-                AANVORA_SELLERS_NODE,
-                AANVORA_ORDERS_NODE,
-                AANVORA_PAYMENTS_NODE,
-            ],
-        }), 200
-
+        return jsonify({"success": True, "app": APP_NAME, "message": "Firebase connection initialized", "nodes": [USERS_NODE, SELLERS_NODE, ORDERS_NODE, PAYMENTS_NODE]})
     except Exception:
         app.logger.exception("Health check failed")
-
-        return error_response(
-            "Firebase connection failed",
-            500,
-        )
+        return response_error("Firebase connection failed", 500)
 
 
-@app.route("/api/test", methods=["GET"])
+@app.get("/api/test")
 def test():
-    return jsonify({
-        "success": True,
-        "app": APP_NAME,
-        "message": "AANVORA API working",
-    }), 200
+    return jsonify({"success": True, "app": APP_NAME, "message": "AANVORA API working"})
 
 
-# ==================================================
-# CHECK USER
-# ==================================================
-
-@app.route("/api/check-user", methods=["POST"])
+@app.post("/api/check-user")
 def check_user():
     try:
-        data = get_request_data()
-
-        if data is None:
-            return error_response("Invalid request", 400)
-
+        data = body()
+        if data is None: return response_error("Invalid request", 400)
         mobile = normalize_mobile(data.get("mobile"))
-
-        if not mobile:
-            return error_response(
-                "Invalid mobile number",
-                400,
-            )
-
-        account, _, account_type = find_account(mobile)
-
-        if account_type == "duplicate":
-            return error_response(
-                "Account records need support verification",
-                409,
-            )
-
-        return jsonify({
-            "success": True,
-            "exists": account is not None,
-            "accountType": account_type,
-        }), 200
-
+        if not mobile: return response_error("Invalid mobile number", 400)
+        account, _, kind = find_account(mobile)
+        if kind == "duplicate": return response_error("Account records need support verification", 409)
+        return jsonify({"success": True, "exists": account is not None, "accountType": kind})
     except Exception:
         app.logger.exception("Account check failed")
-
-        return error_response(
-            "Unable to check account",
-            500,
-        )
+        return response_error("Unable to check account", 500)
 
 
-# ==================================================
-# SIGNUP
-# ==================================================
-
-@app.route("/api/signup", methods=["POST"])
+@app.post("/api/signup")
 def signup():
     try:
-        data = get_request_data()
-
-        if data is None:
-            return error_response("Invalid request", 400)
-
-        mobile = normalize_mobile(data.get("mobile"))
-        name = clean_text(data.get("name"), 100)
-        city = clean_text(data.get("city"), 100)
-        password = data.get("password")
-
-        account_type = str(
-            data.get("accountType") or "user"
-        ).strip().lower()
-
-        if not mobile:
-            return error_response(
-                "Invalid mobile number",
-                400,
-            )
-
-        if not name:
-            return error_response(
-                "Enter a valid full name",
-                400,
-            )
-
-        if (
-            not isinstance(password, str)
-            or len(password) < 8
-            or len(password) > 128
-        ):
-            return error_response(
-                "Password must contain 8 to 128 characters",
-                400,
-            )
-
-        if account_type not in ("user", "seller"):
-            return error_response(
-                "Invalid account type",
-                400,
-            )
-
-        if (
-            users_ref().child(mobile).get() is not None
-            or sellers_ref().child(mobile).get() is not None
-        ):
-            return error_response(
-                "Mobile number already registered",
-                409,
-            )
-
+        data = body()
+        if data is None: return response_error("Invalid request", 400)
+        mobile, name = normalize_mobile(data.get("mobile")), clean_text(data.get("name"), 100)
+        city, password = clean_text(data.get("city"), 100), data.get("password")
+        kind = clean_text(data.get("accountType") or "user", 20).lower()
+        if not mobile: return response_error("Invalid mobile number", 400)
+        if not name: return response_error("Enter a valid full name", 400)
+        if not isinstance(password, str) or not 8 <= len(password) <= 128:
+            return response_error("Password must contain 8 to 128 characters", 400)
+        if kind not in ("user", "seller"): return response_error("Invalid account type", 400)
+        if users_ref().child(mobile).get() is not None or sellers_ref().child(mobile).get() is not None:
+            return response_error("Mobile number already registered", 409)
         salt = secrets.token_hex(16)
-
-        account_ref = (
-            sellers_ref().child(mobile)
-            if account_type == "seller"
-            else users_ref().child(mobile)
-        )
-
-        account_ref.set({
-            "app": APP_NAME,
-            "accountType": account_type,
-            "name": name,
-            "mobile": mobile,
-            "city": city,
-            "passwordSalt": salt,
-            "passwordHash": hash_password(password, salt),
-            "profileStatus": "incomplete",
-            "createdAt": timestamp(),
-        })
-
-        return jsonify({
-            "success": True,
-            "message": "AANVORA account created successfully",
-            "accountType": account_type,
-        }), 201
-
+        target = sellers_ref() if kind == "seller" else users_ref()
+        target.child(mobile).set({"app": APP_NAME, "accountType": kind, "name": name, "mobile": mobile, "city": city, "passwordSalt": salt, "passwordHash": hash_password(password, salt), "profileStatus": "incomplete", "createdAt": timestamp()})
+        return jsonify({"success": True, "message": "AANVORA account created successfully", "accountType": kind}), 201
     except Exception:
         app.logger.exception("Signup failed")
-
-        return error_response(
-            "Signup failed. Please try again.",
-            500,
-        )
+        return response_error("Signup failed. Please try again.", 500)
 
 
-# ==================================================
-# LOGIN
-# ==================================================
-
-@app.route("/api/login", methods=["POST"])
+@app.post("/api/login")
 def login():
     try:
-        data = get_request_data()
-
-        if data is None:
-            return error_response("Invalid request", 400)
-
-        mobile = normalize_mobile(data.get("mobile"))
-        password = data.get("password")
-
-        if (
-            not mobile
-            or not isinstance(password, str)
-            or len(password) > 128
-        ):
-            return error_response(
-                "Invalid mobile number or password",
-                401,
-            )
-
-        account, _, account_type = find_account(mobile)
-
-        if account_type == "duplicate":
-            return error_response(
-                "Account records need support verification",
-                409,
-            )
-
-        if not isinstance(account, dict):
-            return error_response(
-                "Invalid mobile number or password",
-                401,
-            )
-
-        if not verify_password(account, password):
-            return error_response(
-                "Invalid mobile number or password",
-                401,
-            )
-
-        account_type = (
-            account.get("accountType")
-            or account_type
-            or "user"
-        )
-
-        return jsonify({
-            "success": True,
-            "message": "AANVORA login successful",
-            "user": {
-                "name": account.get("name", ""),
-                "mobile": account.get("mobile", mobile),
-                "city": account.get("city", ""),
-                "accountType": account_type,
-                "profileStatus": account.get(
-                    "profileStatus",
-                    "incomplete",
-                ),
-            },
-        }), 200
-
+        data = body()
+        if data is None: return response_error("Invalid request", 400)
+        mobile, password = normalize_mobile(data.get("mobile")), data.get("password")
+        if not mobile or not isinstance(password, str) or len(password) > 128:
+            return response_error("Invalid mobile number or password", 401)
+        account, _, kind = find_account(mobile)
+        if kind == "duplicate": return response_error("Account records need support verification", 409)
+        if not isinstance(account, dict) or not verify_password(account, password):
+            return response_error("Invalid mobile number or password", 401)
+        kind = account.get("accountType") or kind or "user"
+        return jsonify({"success": True, "message": "AANVORA login successful", "user": {"name": account.get("name", ""), "mobile": account.get("mobile", mobile), "city": account.get("city", ""), "accountType": kind, "profileStatus": account.get("profileStatus", "incomplete")}})
     except Exception:
         app.logger.exception("Login failed")
+        return response_error("Login failed. Please try again.", 500)
 
-        return error_response(
-            "Login failed. Please try again.",
-            500,
-        )
+# ---------------- Seller profile ----------------
+def sanitize_crop(crop, index):
+    if not isinstance(crop, dict): raise ValueError(f"Invalid crop at item {index + 1}")
+    name, category = clean_text(crop.get("cropName"), 100), clean_text(crop.get("category"), 100)
+    qty, price = positive_number(crop.get("quantity")), positive_number(crop.get("pricePerKg"))
+    photo, video = crop.get("photoUrl", ""), crop.get("videoUrl", "")
+    if not name or not category: raise ValueError(f"Crop name and category required at item {index + 1}")
+    if qty is None or price is None: raise ValueError(f"Invalid quantity or price for {name}")
+    if not valid_https_url(photo) or not valid_https_url(video): raise ValueError(f"Invalid media URL for {name}")
+    status = crop.get("status", "active")
+    if status not in ("active", "paused"): status = "active"
+    return {"cropId": clean_text(crop.get("cropId"), 100) or uuid.uuid4().hex, "cropName": name, "category": category, "variety": clean_text(crop.get("variety"), 100), "bananaType": clean_text(crop.get("bananaType"), 50), "quantity": qty, "pricePerKg": price, "photoUrl": photo or "", "videoUrl": video or "", "status": status, "createdAt": crop.get("createdAt", timestamp())}
 
 
-# ==================================================
-# SAVE / UPDATE SELLER PROFILE
-# ==================================================
-
-@app.route("/api/seller/profile", methods=["POST"])
+@app.post("/api/seller/profile")
 def save_seller_profile():
     try:
-        data = get_request_data()
-
-        seller, seller_ref, auth_error = authenticate_seller(
-            data
-        )
-
-        if auth_error:
-            return auth_error
-
-        farm_name = clean_text(data.get("farmName"), 100)
-        farm_location = clean_text(
-            data.get("farmLocation"),
-            250,
-        )
-        farm_size = clean_text(data.get("farmSize"), 50)
-        ownership = clean_text(data.get("ownership"), 80)
-        farming_type = clean_text(
-            data.get("farmingType"),
-            100,
-        )
-
-        if not farm_location:
-            return error_response(
-                "Farm location is required",
-                400,
-            )
-
-        if not ownership or not farming_type:
-            return error_response(
-                "Select farm ownership and farming type",
-                400,
-            )
-
-        crops = data.get("crops")
-
-        if not isinstance(crops, list) or not crops:
-            return error_response(
-                "Add at least one crop",
-                400,
-            )
-
-        if len(crops) > MAX_CROPS_PER_SELLER:
-            return error_response(
-                "Maximum 50 crops are allowed",
-                400,
-            )
-
-        clean_crops = []
-
-        for index, crop in enumerate(crops):
-            if not isinstance(crop, dict):
-                return error_response(
-                    f"Invalid crop at item {index + 1}",
-                    400,
-                )
-
-            crop_name = clean_text(
-                crop.get("cropName"),
-                100,
-            )
-            category = clean_text(
-                crop.get("category"),
-                100,
-            )
-            variety = clean_text(
-                crop.get("variety"),
-                100,
-            )
-            banana_type = clean_text(
-                crop.get("bananaType"),
-                50,
-            )
-
-            quantity = valid_positive_number(
-                crop.get("quantity")
-            )
-            price = valid_positive_number(
-                crop.get("pricePerKg")
-            )
-
-            if not crop_name or not category:
-                return error_response(
-                    f"Crop name and category required at item {index + 1}",
-                    400,
-                )
-
-            if quantity is None or price is None:
-                return error_response(
-                    f"Invalid quantity or price for {crop_name}",
-                    400,
-                )
-
-            photo_url = crop.get("photoUrl", "")
-            video_url = crop.get("videoUrl", "")
-
-            if (
-                not valid_https_url(photo_url)
-                or not valid_https_url(video_url)
-            ):
-                return error_response(
-                    f"Invalid media URL for {crop_name}",
-                    400,
-                )
-
-            clean_crops.append({
-                "cropId": clean_text(
-                    crop.get("cropId"),
-                    100,
-                ) or uuid.uuid4().hex,
-                "cropName": crop_name,
-                "category": category,
-                "variety": variety,
-                "bananaType": banana_type,
-                "quantity": quantity,
-                "pricePerKg": price,
-                "photoUrl": photo_url or "",
-                "videoUrl": video_url or "",
-                "status": crop.get("status", "active"),
-            })
-
+        data = body()
+        seller, seller_ref, err = authenticate_seller(data)
+        if err: return err
+        farm = {"farmName": clean_text(data.get("farmName"), 100), "farmLocation": clean_text(data.get("farmLocation"), 250), "farmSize": clean_text(data.get("farmSize"), 50), "ownership": clean_text(data.get("ownership"), 80), "farmingType": clean_text(data.get("farmingType"), 100)}
+        if not farm["farmLocation"]: return response_error("Farm location is required", 400)
+        if not farm["ownership"] or not farm["farmingType"]: return response_error("Select farm ownership and farming type", 400)
+        raw_crops = data.get("crops")
+        if not isinstance(raw_crops, list) or not raw_crops: return response_error("Add at least one crop", 400)
+        if len(raw_crops) > MAX_CROPS_PER_SELLER: return response_error("Maximum 50 crops are allowed", 400)
+        crops = [sanitize_crop(c, i) for i, c in enumerate(raw_crops)]
         pickup = data.get("pickup")
-
-        if not isinstance(pickup, dict):
-            return error_response(
-                "Pickup details are required",
-                400,
-            )
-
-        pickup_name = clean_text(
-            pickup.get("contactName"),
-            100,
-        )
-        pickup_mobile = normalize_mobile(
-            pickup.get("mobile")
-        )
-        pickup_address = clean_text(
-            pickup.get("address"),
-            500,
-        )
-        pickup_pincode = re.sub(
-            r"\D",
-            "",
-            str(pickup.get("pincode") or ""),
-        )
-
-        if (
-            not pickup_name
-            or not pickup_mobile
-            or not pickup_address
-            or not re.fullmatch(r"\d{6}", pickup_pincode)
-        ):
-            return error_response(
-                "Enter valid pickup details",
-                400,
-            )
-
-        if data.get("policyAccepted") is not True:
-            return error_response(
-                "Please accept all seller policies",
-                400,
-            )
-
-        profile = {
-            "farm": {
-                "farmName": farm_name,
-                "farmLocation": farm_location,
-                "farmSize": farm_size,
-                "ownership": ownership,
-                "farmingType": farming_type,
-            },
-            "crops": clean_crops,
-            "pickup": {
-                "contactName": pickup_name,
-                "mobile": pickup_mobile,
-                "address": pickup_address,
-                "pincode": pickup_pincode,
-            },
-            "packingAgreement": {
-                "policyAccepted": True,
-                "acceptedAt": timestamp(),
-            },
-            "profileStatus": "submitted",
-            "updatedAt": timestamp(),
-        }
-
-        seller_ref.update({
-            "sellerProfile": profile,
-            "profileStatus": "submitted",
-            "updatedAt": timestamp(),
-        })
-
-        return jsonify({
-            "success": True,
-            "message": "Seller profile submitted successfully",
-            "accountType": "seller",
-            "profileStatus": "submitted",
-            "sellerProfile": profile,
-        }), 200
-
+        if not isinstance(pickup, dict): return response_error("Pickup details are required", 400)
+        pickup_data = {"contactName": clean_text(pickup.get("contactName"), 100), "mobile": normalize_mobile(pickup.get("mobile")), "address": clean_text(pickup.get("address"), 500), "pincode": re.sub(r"\D", "", str(pickup.get("pincode") or ""))}
+        if not pickup_data["contactName"] or not pickup_data["mobile"] or not pickup_data["address"] or not re.fullmatch(r"\d{6}", pickup_data["pincode"]):
+            return response_error("Enter valid pickup details", 400)
+        if data.get("policyAccepted") is not True: return response_error("Please accept all seller policies", 400)
+        old_profile = seller.get("sellerProfile") or {}
+        profile = {"farm": farm, "crops": crops, "pickup": pickup_data, "packingAgreement": {"policyAccepted": True, "acceptedAt": (old_profile.get("packingAgreement") or {}).get("acceptedAt", timestamp())}, "profileStatus": "submitted", "updatedAt": timestamp()}
+        if old_profile.get("bankDetails"): profile["bankDetails"] = old_profile["bankDetails"]
+        seller_ref.update({"sellerProfile": profile, "profileStatus": "submitted", "updatedAt": timestamp()})
+        return jsonify({"success": True, "message": "Seller profile submitted successfully", "accountType": "seller", "profileStatus": "submitted", "sellerProfile": profile})
+    except ValueError as exc:
+        return response_error(str(exc), 400)
     except Exception:
         app.logger.exception("Seller profile save failed")
-
-        return error_response(
-            "Unable to save seller profile",
-            500,
-        )
+        return response_error("Unable to save seller profile", 500)
 
 
-# ==================================================
-# GET SELLER PROFILE
-# ==================================================
-
-@app.route("/api/seller/profile", methods=["GET"])
+@app.get("/api/seller/profile")
 def get_seller_profile():
     try:
-        seller, _, auth_error = authenticate_seller(
-            get_seller_query_data()
-        )
-
-        if auth_error:
-            return auth_error
-
-        return jsonify({
-            "success": True,
-            "accountType": "seller",
-            "name": seller.get("name", ""),
-            "mobile": seller.get("mobile", ""),
-            "city": seller.get("city", ""),
-            "profileStatus": seller.get(
-                "profileStatus",
-                "incomplete",
-            ),
-            "sellerProfile": seller.get("sellerProfile"),
-        }), 200
-
+        seller, _, err = authenticate_seller(seller_query_data())
+        if err: return err
+        return jsonify({"success": True, "accountType": "seller", "name": seller.get("name", ""), "mobile": seller.get("mobile", ""), "city": seller.get("city", ""), "profileStatus": seller.get("profileStatus", "incomplete"), "sellerProfile": seller.get("sellerProfile")})
     except Exception:
         app.logger.exception("Get seller profile failed")
+        return response_error("Unable to load seller profile", 500)
 
-        return error_response(
-            "Unable to load seller profile",
-            500,
-        )
+# ---------------- Seller dashboard and crops ----------------
+def seller_orders_for(mobile):
+    raw = orders_ref().get() or {}
+    result = []
+    if isinstance(raw, dict):
+        for order_id, order in raw.items():
+            if isinstance(order, dict) and str(order.get("sellerMobile", "")) == str(mobile):
+                item = dict(order); item["orderId"] = order_id; result.append(item)
+    result.sort(key=lambda x: str(x.get("createdAt", "")), reverse=True)
+    return result
 
 
-# ==================================================
-# SELLER DASHBOARD
-# ==================================================
-
-@app.route("/api/seller/dashboard", methods=["GET"])
+@app.get("/api/seller/dashboard")
 def seller_dashboard():
     try:
-        seller, _, auth_error = authenticate_seller(
-            get_seller_query_data()
-        )
-
-        if auth_error:
-            return auth_error
-
-        mobile = seller.get("mobile")
+        seller, _, err = authenticate_seller(seller_query_data())
+        if err: return err
         profile = seller.get("sellerProfile") or {}
-
-        crops = profile.get("crops", [])
-        active_crops = [
-            crop for crop in crops
-            if crop.get("status", "active") == "active"
-        ]
-
-        all_orders = orders_ref().get() or {}
-
-        seller_orders = []
-
-        if isinstance(all_orders, dict):
-            for order_id, order in all_orders.items():
-                if (
-                    isinstance(order, dict)
-                    and str(order.get("sellerMobile", "")) == str(mobile)
-                ):
-                    order_copy = dict(order)
-                    order_copy["orderId"] = order_id
-                    seller_orders.append(order_copy)
-
-        counts = {
-            "total": len(seller_orders),
-            "pending": 0,
-            "upcoming": 0,
-            "completed": 0,
-            "past": 0,
-        }
-
-        for order in seller_orders:
-            status = str(
-                order.get("status", "")
-            ).lower()
-
-            if status == "pending":
-                counts["pending"] += 1
-            elif status in ("confirmed", "upcoming", "preparing", "ready_for_pickup"):
-                counts["upcoming"] += 1
-            elif status == "completed":
-                counts["completed"] += 1
-            elif status in ("cancelled", "rejected", "past"):
-                counts["past"] += 1
-
-        return jsonify({
-            "success": True,
-            "app": APP_NAME,
-            "seller": {
-                "name": seller.get("name", ""),
-                "mobile": mobile,
-                "city": seller.get("city", ""),
-                "profileStatus": seller.get(
-                    "profileStatus",
-                    "incomplete",
-                ),
-            },
-            "farm": profile.get("farm", {}),
-            "pickup": profile.get("pickup", {}),
-            "cropSummary": {
-                "total": len(crops),
-                "active": len(active_crops),
-                "paused": len(crops) - len(active_crops),
-            },
-            "orderSummary": counts,
-            "orders": seller_orders,
-        }), 200
-
+        crops = profile.get("crops", []) if isinstance(profile.get("crops", []), list) else []
+        orders = seller_orders_for(seller.get("mobile"))
+        counts = {"total": len(orders), "pending": 0, "upcoming": 0, "completed": 0, "past": 0}
+        for order in orders:
+            status = str(order.get("status", "")).lower()
+            if status == "pending": counts["pending"] += 1
+            elif status in ("confirmed", "upcoming", "preparing", "ready_for_pickup"): counts["upcoming"] += 1
+            elif status == "completed": counts["completed"] += 1
+            elif status in ("cancelled", "rejected", "past"): counts["past"] += 1
+        return jsonify({"success": True, "app": APP_NAME, "seller": {"name": seller.get("name", ""), "mobile": seller.get("mobile", ""), "city": seller.get("city", ""), "profileStatus": seller.get("profileStatus", "incomplete")}, "farm": profile.get("farm", {}), "pickup": profile.get("pickup", {}), "cropSummary": {"total": len(crops), "active": sum(1 for c in crops if c.get("status", "active") == "active"), "paused": sum(1 for c in crops if c.get("status") == "paused")}, "orderSummary": counts, "orders": orders})
     except Exception:
         app.logger.exception("Seller dashboard failed")
-
-        return error_response(
-            "Unable to load seller dashboard",
-            500,
-        )
+        return response_error("Unable to load seller dashboard", 500)
 
 
-# ==================================================
-# SELLER CROP MANAGEMENT
-# ==================================================
-
-@app.route("/api/seller/crops", methods=["POST"])
+@app.post("/api/seller/crops")
 def manage_seller_crops():
     try:
-        data = get_request_data()
-
-        seller, seller_ref, auth_error = authenticate_seller(
-            data
-        )
-
-        if auth_error:
-            return auth_error
-
+        data = body()
+        seller, seller_ref, err = authenticate_seller(data)
+        if err: return err
         profile = seller.get("sellerProfile") or {}
         crops = profile.get("crops", [])
-
-        if not isinstance(crops, list):
-            crops = []
-
-        action = clean_text(
-            data.get("action"),
-            30,
-        ).lower()
-
-        crop_id = clean_text(
-            data.get("cropId"),
-            100,
-        )
-
+        if not isinstance(crops, list): crops = []
+        action, crop_id = clean_text(data.get("action"), 30).lower(), clean_text(data.get("cropId"), 100)
         if action == "add":
-            if len(crops) >= MAX_CROPS_PER_SELLER:
-                return error_response(
-                    "Maximum 50 crops are allowed",
-                    400,
-                )
-
-            crop_name = clean_text(
-                data.get("cropName"),
-                100,
-            )
-            category = clean_text(
-                data.get("category"),
-                100,
-            )
-            quantity = valid_positive_number(
-                data.get("quantity")
-            )
-            price = valid_positive_number(
-                data.get("pricePerKg")
-            )
-
-            if not crop_name or not category:
-                return error_response(
-                    "Crop name and category are required",
-                    400,
-                )
-
-            if quantity is None or price is None:
-                return error_response(
-                    "Enter valid quantity and price",
-                    400,
-                )
-
-            crop = {
-                "cropId": uuid.uuid4().hex,
-                "cropName": crop_name,
-                "category": category,
-                "variety": clean_text(
-                    data.get("variety"),
-                    100,
-                ),
-                "bananaType": clean_text(
-                    data.get("bananaType"),
-                    50,
-                ),
-                "quantity": quantity,
-                "pricePerKg": price,
-                "photoUrl": data.get("photoUrl", ""),
-                "videoUrl": data.get("videoUrl", ""),
-                "status": "active",
-                "createdAt": timestamp(),
-            }
-
-            if (
-                not valid_https_url(crop["photoUrl"])
-                or not valid_https_url(crop["videoUrl"])
-            ):
-                return error_response(
-                    "Media URLs must use HTTPS",
-                    400,
-                )
-
-            crops.append(crop)
-
+            if len(crops) >= MAX_CROPS_PER_SELLER: return response_error("Maximum 50 crops are allowed", 400)
+            crops.append(sanitize_crop(data, len(crops)))
         elif action in ("edit", "update"):
-            found = False
-
-            for index, crop in enumerate(crops):
-                if crop.get("cropId") == crop_id:
-                    found = True
-
-                    for field in (
-                        "cropName",
-                        "category",
-                        "variety",
-                        "bananaType",
-                        "photoUrl",
-                        "videoUrl",
-                    ):
-                        if field in data:
-                            crop[field] = clean_text(
-                                data[field],
-                                2048 if field.endswith("Url") else 100,
-                            )
-
-                    if "quantity" in data:
-                        quantity = valid_positive_number(
-                            data.get("quantity")
-                        )
-
-                        if quantity is None:
-                            return error_response(
-                                "Invalid crop quantity",
-                                400,
-                            )
-
-                        crop["quantity"] = quantity
-
-                    if "pricePerKg" in data:
-                        price = valid_positive_number(
-                            data.get("pricePerKg")
-                        )
-
-                        if price is None:
-                            return error_response(
-                                "Invalid crop price",
-                                400,
-                            )
-
-                        crop["pricePerKg"] = price
-
-                    if (
-                        not valid_https_url(crop.get("photoUrl", ""))
-                        or not valid_https_url(crop.get("videoUrl", ""))
-                    ):
-                        return error_response(
-                            "Media URLs must use HTTPS",
-                            400,
-                        )
-
-                    crops[index] = crop
-                    break
-
-            if not found:
-                return error_response(
-                    "Crop not found",
-                    404,
-                )
-
+            target = next((c for c in crops if c.get("cropId") == crop_id), None)
+            if target is None: return response_error("Crop not found", 404)
+            for key, limit in (("cropName",100),("category",100),("variety",100),("bananaType",50),("photoUrl",2048),("videoUrl",2048)):
+                if key in data: target[key] = clean_text(data[key], limit)
+            if "quantity" in data:
+                n = positive_number(data["quantity"])
+                if n is None: return response_error("Invalid crop quantity", 400)
+                target["quantity"] = n
+            if "pricePerKg" in data:
+                n = positive_number(data["pricePerKg"])
+                if n is None: return response_error("Invalid crop price", 400)
+                target["pricePerKg"] = n
+            if not target.get("cropName") or not target.get("category"): return response_error("Crop name and category are required", 400)
+            if not valid_https_url(target.get("photoUrl", "")) or not valid_https_url(target.get("videoUrl", "")): return response_error("Media URLs must use HTTPS", 400)
         elif action in ("pause", "resume"):
-            found = False
-
-            for crop in crops:
-                if crop.get("cropId") == crop_id:
-                    crop["status"] = (
-                        "paused" if action == "pause" else "active"
-                    )
-                    found = True
-                    break
-
-            if not found:
-                return error_response(
-                    "Crop not found",
-                    404,
-                )
-
+            target = next((c for c in crops if c.get("cropId") == crop_id), None)
+            if target is None: return response_error("Crop not found", 404)
+            target["status"] = "paused" if action == "pause" else "active"
         elif action == "delete":
-            original_length = len(crops)
-
-            crops = [
-                crop for crop in crops
-                if crop.get("cropId") != crop_id
-            ]
-
-            if len(crops) == original_length:
-                return error_response(
-                    "Crop not found",
-                    404,
-                )
-
+            updated = [c for c in crops if c.get("cropId") != crop_id]
+            if len(updated) == len(crops): return response_error("Crop not found", 404)
+            if not updated: return response_error("At least one crop must remain", 400)
+            crops = updated
         else:
-            return error_response(
-                "Invalid crop action",
-                400,
-            )
-
-        profile["crops"] = crops
-        profile["updatedAt"] = timestamp()
-
-        seller_ref.update({
-            "sellerProfile": profile,
-            "updatedAt": timestamp(),
-        })
-
-        return jsonify({
-            "success": True,
-            "message": "Crop details updated successfully",
-            "crops": crops,
-        }), 200
-
+            return response_error("Invalid crop action", 400)
+        profile["crops"] = crops; profile["updatedAt"] = timestamp()
+        seller_ref.update({"sellerProfile": profile, "updatedAt": timestamp()})
+        return jsonify({"success": True, "message": "Crop details updated successfully", "crops": crops})
     except Exception:
         app.logger.exception("Crop management failed")
+        return response_error("Unable to update crop details", 500)
 
-        return error_response(
-            "Unable to update crop details",
-            500,
-        )
-
-
-# ==================================================
-# SELLER ORDERS
-# ==================================================
-
-@app.route("/api/seller/orders", methods=["GET"])
+# ---------------- Orders and payments ----------------
+@app.get("/api/seller/orders")
 def seller_orders():
     try:
-        seller, _, auth_error = authenticate_seller(
-            get_seller_query_data()
-        )
-
-        if auth_error:
-            return auth_error
-
-        mobile = seller.get("mobile")
-        all_orders = orders_ref().get() or {}
-
-        result = []
-
-        if isinstance(all_orders, dict):
-            for order_id, order in all_orders.items():
-                if (
-                    isinstance(order, dict)
-                    and str(order.get("sellerMobile", "")) == str(mobile)
-                ):
-                    item = dict(order)
-                    item["orderId"] = order_id
-                    result.append(item)
-
-        filter_status = clean_text(
-            request.args.get("status"),
-            30,
-        ).lower()
-
-        if filter_status:
-            result = [
-                order for order in result
-                if str(order.get("status", "")).lower()
-                == filter_status
-            ]
-
-        return jsonify({
-            "success": True,
-            "orders": result,
-            "total": len(result),
-        }), 200
-
+        seller, _, err = authenticate_seller(seller_query_data())
+        if err: return err
+        result = seller_orders_for(seller.get("mobile"))
+        status = clean_text(request.args.get("status"), 30).lower()
+        if status: result = [o for o in result if str(o.get("status", "")).lower() == status]
+        return jsonify({"success": True, "orders": result, "total": len(result)})
     except Exception:
         app.logger.exception("Seller orders failed")
-
-        return error_response(
-            "Unable to load seller orders",
-            500,
-        )
+        return response_error("Unable to load seller orders", 500)
 
 
-# ==================================================
-# SELLER ORDER STATUS UPDATE
-# ==================================================
-
-@app.route("/api/seller/orders/status", methods=["POST"])
+@app.post("/api/seller/orders/status")
 def update_seller_order_status():
     try:
-        data = get_request_data()
-
-        seller, _, auth_error = authenticate_seller(data)
-
-        if auth_error:
-            return auth_error
-
-        order_id = clean_text(
-            data.get("orderId"),
-            150,
-        )
-        new_status = clean_text(
-            data.get("status"),
-            50,
-        ).lower()
-
-        allowed_statuses = {
-            "confirmed",
-            "preparing",
-            "ready_for_pickup",
-            "completed",
-        }
-
-        if not order_id:
-            return error_response(
-                "Order ID is required",
-                400,
-            )
-
-        if new_status not in allowed_statuses:
-            return error_response(
-                "Invalid order status",
-                400,
-            )
-
-        order_ref = orders_ref().child(order_id)
-        order = order_ref.get()
-
-        if not isinstance(order, dict):
-            return error_response(
-                "Order not found",
-                404,
-            )
-
-        if str(order.get("sellerMobile", "")) != str(
-            seller.get("mobile", "")
-        ):
-            return error_response(
-                "You cannot update this order",
-                403,
-            )
-
-        current_status = str(
-            order.get("status", "")
-        ).lower()
-
-        transitions = {
-            "pending": ["confirmed"],
-            "confirmed": ["preparing"],
-            "preparing": ["ready_for_pickup"],
-            "ready_for_pickup": ["completed"],
-        }
-
-        if new_status not in transitions.get(
-            current_status,
-            [],
-        ):
-            return error_response(
-                "This order status change is not allowed",
-                400,
-            )
-
-        order_ref.update({
-            "status": new_status,
-            "sellerUpdatedAt": timestamp(),
-        })
-
-        return jsonify({
-            "success": True,
-            "message": "Order status updated",
-            "orderId": order_id,
-            "status": new_status,
-        }), 200
-
+        data = body(); seller, _, err = authenticate_seller(data)
+        if err: return err
+        order_id, status = clean_text(data.get("orderId"), 150), clean_text(data.get("status"), 50).lower()
+        if status not in {"confirmed", "preparing", "ready_for_pickup", "completed"}: return response_error("Invalid order status", 400)
+        order_ref = orders_ref().child(order_id); order = order_ref.get()
+        if not isinstance(order, dict): return response_error("Order not found", 404)
+        if str(order.get("sellerMobile", "")) != str(seller.get("mobile", "")): return response_error("You cannot update this order", 403)
+        transitions = {"pending": ["confirmed"], "confirmed": ["preparing"], "preparing": ["ready_for_pickup"], "ready_for_pickup": ["completed"]}
+        if status not in transitions.get(str(order.get("status", "")).lower(), []): return response_error("This order status change is not allowed", 400)
+        order_ref.update({"status": status, "sellerUpdatedAt": timestamp()})
+        return jsonify({"success": True, "message": "Order status updated", "orderId": order_id, "status": status})
     except Exception:
         app.logger.exception("Order status update failed")
-
-        return error_response(
-            "Unable to update order",
-            500,
-        )
+        return response_error("Unable to update order", 500)
 
 
-# ==================================================
-# SELLER BANK / UPI DETAILS
-# ==================================================
-
-@app.route("/api/seller/bank", methods=["GET"])
-def get_seller_bank():
-    try:
-        seller, _, auth_error = authenticate_seller(
-            get_seller_query_data()
-        )
-
-        if auth_error:
-            return auth_error
-
-        bank = (
-            seller.get("sellerProfile", {}).get("bankDetails")
-            or {}
-        )
-
-        # Never return the full account number.
-        safe_bank = dict(bank)
-
-        if safe_bank.get("accountNumber"):
-            safe_bank["accountNumber"] = (
-                "XXXXXX" + str(safe_bank["accountNumber"])[-4:]
-            )
-
-        return jsonify({
-            "success": True,
-            "bankDetails": safe_bank,
-        }), 200
-
-    except Exception:
-        app.logger.exception("Get bank details failed")
-
-        return error_response(
-            "Unable to load bank details",
-            500,
-        )
-
-
-@app.route("/api/seller/bank", methods=["POST"])
-def save_seller_bank():
-    try:
-        data = get_request_data()
-
-        seller, seller_ref, auth_error = authenticate_seller(
-            data
-        )
-
-        if auth_error:
-            return auth_error
-
-        account_holder = clean_text(
-            data.get("accountHolder"),
-            100,
-        )
-        account_number = re.sub(
-            r"\s",
-            "",
-            str(data.get("accountNumber") or ""),
-        )
-        ifsc = clean_text(
-            data.get("ifsc"),
-            20,
-        ).upper()
-        upi_id = clean_text(
-            data.get("upiId"),
-            100,
-        )
-
-        if not account_holder:
-            return error_response(
-                "Account holder name is required",
-                400,
-            )
-
-        if not re.fullmatch(r"\d{9,18}", account_number):
-            return error_response(
-                "Enter a valid bank account number",
-                400,
-            )
-
-        if not re.fullmatch(
-            r"[A-Z]{4}0[A-Z0-9]{6}",
-            ifsc,
-        ):
-            return error_response(
-                "Enter a valid IFSC code",
-                400,
-            )
-
-        if upi_id and not re.fullmatch(
-            r"[A-Za-z0-9._-]{2,256}@[A-Za-z]{2,64}",
-            upi_id,
-        ):
-            return error_response(
-                "Enter a valid UPI ID",
-                400,
-            )
-
-        profile = seller.get("sellerProfile") or {}
-
-        # IMPORTANT:
-        # This stores the account number in Firebase.
-        # Use encrypted storage and restrict database access
-        # before enabling real payouts in production.
-        bank_details = {
-            "accountHolder": account_holder,
-            "accountNumber": account_number,
-            "accountLast4": account_number[-4:],
-            "ifsc": ifsc,
-            "upiId": upi_id,
-            "updatedAt": timestamp(),
-        }
-
-        profile["bankDetails"] = bank_details
-
-        seller_ref.update({
-            "sellerProfile": profile,
-            "updatedAt": timestamp(),
-        })
-
-        return jsonify({
-            "success": True,
-            "message": "Bank details saved successfully",
-            "bankDetails": {
-                "accountHolder": account_holder,
-                "accountNumber": "XXXXXX" + account_number[-4:],
-                "ifsc": ifsc,
-                "upiId": upi_id,
-            },
-        }), 200
-
-    except Exception:
-        app.logger.exception("Save bank details failed")
-
-        return error_response(
-            "Unable to save bank details",
-            500,
-        )
-
-
-# ==================================================
-# SELLER PAYMENT HISTORY
-# ==================================================
-
-@app.route("/api/seller/payments", methods=["GET"])
+@app.get("/api/seller/payments")
 def seller_payments():
     try:
-        seller, _, auth_error = authenticate_seller(
-            get_seller_query_data()
-        )
-
-        if auth_error:
-            return auth_error
-
-        mobile = seller.get("mobile")
-        all_payments = payments_ref().get() or {}
-
-        result = []
-
-        if isinstance(all_payments, dict):
-            for payment_id, payment in all_payments.items():
-                if (
-                    isinstance(payment, dict)
-                    and str(payment.get("sellerMobile", "")) == str(mobile)
-                ):
-                    item = dict(payment)
-                    item["paymentId"] = payment_id
-                    result.append(item)
-
-        total_paid = 0.0
-
-        for payment in result:
-            if str(payment.get("status", "")).lower() == "paid":
-                try:
-                    total_paid += float(payment.get("amount", 0))
-                except (TypeError, ValueError):
-                    pass
-
-        return jsonify({
-            "success": True,
-            "payments": result,
-            "totalPayments": len(result),
-            "totalPaid": total_paid,
-        }), 200
-
+        seller, _, err = authenticate_seller(seller_query_data())
+        if err: return err
+        raw = payments_ref().get() or {}; result = []
+        if isinstance(raw, dict):
+            for payment_id, payment in raw.items():
+                if isinstance(payment, dict) and str(payment.get("sellerMobile", "")) == str(seller.get("mobile", "")):
+                    item = dict(payment); item["paymentId"] = payment_id; result.append(item)
+        total = sum(float(p.get("amount", 0) or 0) for p in result if str(p.get("status", "")).lower() == "paid")
+        return jsonify({"success": True, "payments": result, "totalPayments": len(result), "totalPaid": total})
     except Exception:
-        app.logger.exception("Seller payment history failed")
+        app.logger.exception("Seller payments failed")
+        return response_error("Unable to load payment history", 500)
 
-        return error_response(
-            "Unable to load payment history",
-            500,
-        )
+# ---------------- Encrypted bank / UPI ----------------
+@app.get("/api/seller/bank")
+def get_seller_bank():
+    try:
+        seller, _, err = authenticate_seller(seller_query_data())
+        if err: return err
+        bank = ((seller.get("sellerProfile") or {}).get("bankDetails") or {})
+        last4 = bank.get("accountLast4", "")
+        if not last4 and bank.get("accountNumber"):
+            last4 = str(bank.get("accountNumber"))[-4:]  # legacy plaintext records: never returned in full
+        safe = {"accountHolder": bank.get("accountHolder", ""), "accountNumber": ("XXXXXX" + str(last4)) if last4 else "", "accountLast4": last4, "ifsc": bank.get("ifsc", ""), "upiId": bank.get("upiId", ""), "updatedAt": bank.get("updatedAt")}
+        return jsonify({"success": True, "bankDetails": safe})
+    except Exception:
+        app.logger.exception("Get bank details failed")
+        return response_error("Unable to load bank details", 500)
 
 
-# ==================================================
-# FORGOT PASSWORD / RESET PASSWORD
-# ==================================================
+@app.post("/api/seller/bank")
+def save_seller_bank():
+    try:
+        data = body(); seller, seller_ref, err = authenticate_seller(data)
+        if err: return err
+        holder = clean_text(data.get("accountHolder"), 100)
+        number = re.sub(r"\s", "", str(data.get("accountNumber") or ""))
+        ifsc = clean_text(data.get("ifsc"), 20).upper()
+        upi = clean_text(data.get("upiId"), 100)
+        if not holder: return response_error("Account holder name is required", 400)
+        if not re.fullmatch(r"\d{9,18}", number): return response_error("Enter a valid bank account number", 400)
+        if not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", ifsc): return response_error("Enter a valid IFSC code", 400)
+        if upi and not re.fullmatch(r"[A-Za-z0-9._-]{2,256}@[A-Za-z]{2,64}", upi): return response_error("Enter a valid UPI ID", 400)
+        cipher = bank_cipher()
+        encrypted = cipher.encrypt(number.encode("utf-8")).decode("ascii")
+        profile = seller.get("sellerProfile") or {}
+        profile["bankDetails"] = {"accountHolder": holder, "accountNumberEncrypted": encrypted, "accountLast4": number[-4:], "ifsc": ifsc, "upiId": upi, "updatedAt": timestamp()}
+        seller_ref.update({"sellerProfile": profile, "updatedAt": timestamp()})
+        return jsonify({"success": True, "message": "Bank details saved securely", "bankDetails": {"accountHolder": holder, "accountNumber": "XXXXXX" + number[-4:], "accountLast4": number[-4:], "ifsc": ifsc, "upiId": upi}})
+    except RuntimeError as exc:
+        return response_error(str(exc), 503)
+    except Exception:
+        app.logger.exception("Save bank details failed")
+        return response_error("Unable to save bank details", 500)
 
-@app.route("/api/reset-password", methods=["POST"])
+# ---------------- Password reset ----------------
+@app.post("/api/reset-password")
 def reset_password():
     try:
-        data = get_request_data()
-
-        if data is None:
-            return error_response("Invalid request", 400)
-
-        mobile = normalize_mobile(data.get("mobile"))
-        otp = data.get("otp")
-        password = data.get("password")
-
-        if not mobile:
-            return error_response(
-                "Invalid mobile number",
-                400,
-            )
-
-        if (
-            not isinstance(otp, str)
-            or not re.fullmatch(r"\d{6}", otp)
-        ):
-            return error_response(
-                "Enter a valid 6-digit OTP",
-                400,
-            )
-
-        if (
-            not isinstance(password, str)
-            or len(password) < 8
-            or len(password) > 128
-        ):
-            return error_response(
-                "Password must contain 8 to 128 characters",
-                400,
-            )
-
-        expected_otp = os.environ.get(
-            "AANVORA_TEST_OTP"
-        )
-
-        if not expected_otp:
-            return error_response(
-                "Password reset OTP service is not configured",
-                503,
-            )
-
-        if not hmac.compare_digest(
-            otp,
-            expected_otp,
-        ):
-            return error_response(
-                "Invalid OTP",
-                400,
-            )
-
-        account, account_ref, account_type = find_account(
-            mobile
-        )
-
-        if account_type == "duplicate":
-            return error_response(
-                "Account records need support verification",
-                409,
-            )
-
-        if not isinstance(account, dict) or account_ref is None:
-            return error_response(
-                "AANVORA account not found",
-                404,
-            )
-
-        new_salt = secrets.token_hex(16)
-
-        account_ref.update({
-            "passwordSalt": new_salt,
-            "passwordHash": hash_password(
-                password,
-                new_salt,
-            ),
-            "updatedAt": timestamp(),
-        })
-
-        return jsonify({
-            "success": True,
-            "message": "Password reset successfully",
-            "accountType": account_type,
-        }), 200
-
+        data = body()
+        if data is None: return response_error("Invalid request", 400)
+        mobile, otp, password = normalize_mobile(data.get("mobile")), data.get("otp"), data.get("password")
+        if not mobile: return response_error("Invalid mobile number", 400)
+        if not isinstance(otp, str) or not re.fullmatch(r"\d{6}", otp): return response_error("Enter a valid 6-digit OTP", 400)
+        if not isinstance(password, str) or not 8 <= len(password) <= 128: return response_error("Password must contain 8 to 128 characters", 400)
+        expected = os.environ.get("AANVORA_TEST_OTP")
+        if not expected: return response_error("Password reset OTP service is not configured", 503)
+        if not hmac.compare_digest(otp, expected): return response_error("Invalid OTP", 400)
+        account, account_ref, kind = find_account(mobile)
+        if kind == "duplicate": return response_error("Account records need support verification", 409)
+        if not isinstance(account, dict) or account_ref is None: return response_error("AANVORA account not found", 404)
+        salt = secrets.token_hex(16)
+        account_ref.update({"passwordSalt": salt, "passwordHash": hash_password(password, salt), "updatedAt": timestamp()})
+        return jsonify({"success": True, "message": "Password reset successfully", "accountType": kind})
     except Exception:
         app.logger.exception("Password reset failed")
-
-        return error_response(
-            "Password reset failed",
-            500,
-        )
-
-
-# ==================================================
-# REQUEST SIZE ERROR
-# ==================================================
+        return response_error("Password reset failed", 500)
 
 @app.errorhandler(413)
-def request_too_large(_error):
-    return error_response(
-        "Request is too large. Upload media to Firebase Storage and send only URLs.",
-        413,
-    )
-
-
-# ==================================================
-# GLOBAL ERROR HANDLER
-# ==================================================
+def too_large(_error): return response_error("Request too large. Upload media to Firebase Storage and send only URLs.", 413)
 
 @app.errorhandler(404)
-def not_found(_error):
-    return error_response(
-        "API endpoint not found",
-        404,
-    )
-
-
-# ==================================================
-# LOCAL DEVELOPMENT
-# ==================================================
+def not_found(_error): return response_error("API endpoint not found", 404)
 
 if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=5000,
-        debug=False,
-    )
+    app.run(host="0.0.0.0", port=5000, debug=False)
