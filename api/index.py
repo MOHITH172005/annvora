@@ -493,6 +493,137 @@ def login():
 
 
 # --------------------------------------------------
+# FORGOT PASSWORD / RESET PASSWORD
+# --------------------------------------------------
+
+@app.route("/api/reset-password", methods=["POST"])
+def reset_password():
+
+    try:
+
+        data = get_request_data()
+
+        if data is None:
+            return error_response(
+                "Invalid request",
+                400
+            )
+
+        mobile = normalize_mobile(
+            data.get("mobile")
+        )
+
+        otp = data.get("otp")
+
+        password = data.get("password")
+
+        if not mobile:
+            return error_response(
+                "Invalid mobile number",
+                400
+            )
+
+        if (
+            not isinstance(otp, str)
+            or not re.fullmatch(r"\d{6}", otp)
+        ):
+            return error_response(
+                "Enter a valid 6-digit OTP",
+                400
+            )
+
+        if (
+            not isinstance(password, str)
+            or len(password) < 8
+            or len(password) > 128
+        ):
+            return error_response(
+                "Password must contain 8 to 128 characters",
+                400
+            )
+
+        # Temporary testing OTP.
+        # Configure this value in Vercel environment variables.
+        expected_otp = os.environ.get(
+            "AANVORA_TEST_OTP"
+        )
+
+        if not expected_otp:
+
+            return error_response(
+                "Password reset OTP service is not configured",
+                503
+            )
+
+        if not hmac.compare_digest(
+            otp,
+            expected_otp
+        ):
+
+            return error_response(
+                "Invalid OTP",
+                400
+            )
+
+        user_ref = (
+            aanvora_users_ref()
+            .child(mobile)
+        )
+
+        user = user_ref.get()
+
+        if not isinstance(user, dict):
+
+            return error_response(
+                "AANVORA account not found",
+                404
+            )
+
+        # Generate a fresh random salt.
+        new_salt = secrets.token_hex(16)
+
+        # Use the same hashing algorithm as signup/login.
+        new_password_hash = hash_password(
+            password,
+            new_salt
+        )
+
+        # Update only password-related fields.
+        user_ref.update({
+
+            "passwordSalt": new_salt,
+
+            "passwordHash": new_password_hash,
+
+            "updatedAt": {
+                ".sv": "timestamp"
+            }
+
+        })
+
+        return jsonify({
+
+            "success": True,
+
+            "app": APP_NAME,
+
+            "message": "AANVORA password reset successfully"
+
+        }), 200
+
+    except Exception:
+
+        app.logger.exception(
+            "AANVORA password reset failed"
+        )
+
+        return error_response(
+            "Password reset failed. Please try again.",
+            500
+        )
+
+
+# --------------------------------------------------
 # LOCAL DEVELOPMENT
 # --------------------------------------------------
 
