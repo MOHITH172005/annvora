@@ -7,11 +7,32 @@ import secrets
 import hmac
 
 from flask import Flask, request, jsonify
+from flask_cors import CORS
+
 import firebase_admin
 from firebase_admin import credentials, db
 
 
+# --------------------------------------------------
+# FLASK APP + CORS CONFIGURATION
+# --------------------------------------------------
+
 app = Flask(__name__)
+
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": "*",
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": [
+                "Content-Type",
+                "Authorization"
+            ]
+        }
+    }
+)
+
 
 # --------------------------------------------------
 # AANVORA CONFIGURATION
@@ -24,7 +45,6 @@ FIREBASE_DATABASE_URL = (
     "asia-southeast1.firebasedatabase.app"
 )
 
-# All AANVORA signup accounts are stored here.
 AANVORA_USERS_NODE = "annvora_signup"
 
 PBKDF2_ITERATIONS = 310000
@@ -36,8 +56,12 @@ PBKDF2_ITERATIONS = 310000
 
 def initialize_firebase():
 
-    if firebase_admin._apps:
+    try:
+        firebase_admin.get_app("annvora_backend")
         return
+
+    except ValueError:
+        pass
 
     service_account_json = os.environ.get(
         "FIREBASE_SERVICE_ACCOUNT"
@@ -304,7 +328,7 @@ def signup():
             .child(mobile)
         )
 
-        # Prevent duplicate AANVORA accounts.
+        # Prevent duplicate accounts.
         if user_ref.get() is not None:
 
             return error_response(
