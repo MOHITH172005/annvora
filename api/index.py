@@ -5,6 +5,8 @@ import hashlib
 import secrets
 import hmac
 import uuid
+import math
+from datetime import datetime, timedelta, timezone
 import base64
 from urllib.parse import urlparse
 
@@ -239,6 +241,26 @@ def login():
         app.logger.exception("Login failed")
         return response_error("Login failed. Please try again.", 500)
 
+def _coordinate(value, minimum, maximum):
+    if value in (None, ""):
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) and minimum <= number <= maximum else None
+    except (TypeError, ValueError):
+        return None
+
+
+def distance_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance between buyer and seller coordinates."""
+    radius = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return radius * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
 # ---------------- Seller profile ----------------
 def sanitize_crop(crop, index):
     if not isinstance(crop, dict): raise ValueError(f"Invalid crop at item {index + 1}")
@@ -259,7 +281,7 @@ def save_seller_profile():
         data = body()
         seller, seller_ref, err = authenticate_seller(data)
         if err: return err
-        farm = {"farmName": clean_text(data.get("farmName"), 100), "farmLocation": clean_text(data.get("farmLocation"), 250), "farmSize": clean_text(data.get("farmSize"), 50), "ownership": clean_text(data.get("ownership"), 80), "farmingType": clean_text(data.get("farmingType"), 100)}
+        farm = {"farmName": clean_text(data.get("farmName"), 100), "farmLocation": clean_text(data.get("farmLocation"), 250), "farmSize": clean_text(data.get("farmSize"), 50), "ownership": clean_text(data.get("ownership"), 80), "farmingType": clean_text(data.get("farmingType"), 100), "latitude": _coordinate(data.get("latitude"), -90, 90), "longitude": _coordinate(data.get("longitude"), -180, 180)}
         if not farm["farmLocation"]: return response_error("Farm location is required", 400)
         if not farm["ownership"] or not farm["farmingType"]: return response_error("Select farm ownership and farming type", 400)
         raw_crops = data.get("crops")
@@ -275,6 +297,7 @@ def save_seller_profile():
         old_profile = seller.get("sellerProfile") or {}
         profile = {"farm": farm, "crops": crops, "pickup": pickup_data, "packingAgreement": {"policyAccepted": True, "acceptedAt": (old_profile.get("packingAgreement") or {}).get("acceptedAt", timestamp())}, "profileStatus": "submitted", "updatedAt": timestamp()}
         if old_profile.get("bankDetails"): profile["bankDetails"] = old_profile["bankDetails"]
+        if old_profile.get("expressDelivery"): profile["expressDelivery"] = old_profile["expressDelivery"]
         seller_ref.update({"sellerProfile": profile, "profileStatus": "submitted", "updatedAt": timestamp()})
         return jsonify({"success": True, "message": "Seller profile submitted successfully", "accountType": "seller", "profileStatus": "submitted", "sellerProfile": profile})
     except ValueError as exc:
@@ -293,6 +316,88 @@ def get_seller_profile():
     except Exception:
         app.logger.exception("Get seller profile failed")
         return response_error("Unable to load seller profile", 500)
+
+
+@app.post("/api/seller/express-delivery")
+def set_seller_express_delivery():
+    """Seller-controlled Express Delivery availability."""
+    try:
+        data = body()
+        if data is None:
+            return response_error("Invalid request", 400)
+        seller, seller_ref, err = authenticate_seller(data)
+        if err:
+            return err
+        if seller.get("profileStatus") != "submitted":
+            return response_error("Complete your seller profile before enabling Express Delivery", 400)
+        enabled = data.get("enabled")
+        if not isinstance(enabled, bool):
+            return response_error("enabled must be true or false", 400)
+        profile = seller.get("sellerProfile") or {}
+        express = {
+            "enabled": enabled,
+            "serviceRadiusKm": 10,
+            "deliveryTimeLimitHours": 2,
+            "updatedAt": timestamp(),
+        }
+        profile["expressDelivery"] = express
+        seller_ref.update({"sellerProfile": profile, "updatedAt": timestamp()})
+        return jsonify({"success": True, "message": "Express Delivery setting updated", "expressDelivery": express})
+    except Exception:
+        app.logger.exception("Express Delivery setting failed")
+        return response_error("Unable to update Express Delivery", 500)
+
+
+@app.post("/api/express/availability")
+def check_express_delivery_availability():
+    """Buyer app calls this before showing Express Delivery for a seller."""
+    try:
+        data = body()
+        if data is None:
+            return response_error("Invalid request", 400)
+        seller_mobile = normalize_mobile(data.get("sellerMobile"))
+        buyer_lat = _coordinate(data.get("buyerLatitude"), -90, 90)
+        buyer_lng = _coordinate(data.get("buyerLongitude"), -180, 180)
+        if not seller_mobile or buyer_lat is None or buyer_lng is None:
+            return response_error("Valid seller mobile and buyer coordinates are required", 400)
+        seller = sellers_ref().child(seller_mobile).get()
+        if not isinstance(seller, dict):
+            return response_error("Seller not found", 404)
+        profile = seller.get("sellerProfile") or {}
+        express = profile.get("expressDelivery") or {}
+        farm = profile.get("farm") or {}
+        if express.get("enabled") is not True:
+            return jsonify({"success": True, "available": False, "reason": "seller_disabled"})
+        seller_lat = _coordinate(farm.get("latitude"), -90, 90)
+        seller_lng = _coordinate(farm.get("longitude"), -180, 180)
+        if seller_lat is None or seller_lng is None:
+            return jsonify({"success": True, "available": False, "reason": "seller_location_not_set"})
+        distance = distance_km(seller_lat, seller_lng, buyer_lat, buyer_lng)
+        available = distance <= float(express.get("serviceRadiusKm", 10))
+        return jsonify({
+            "success": True,
+            "available": available,
+            "distanceKm": round(distance, 2),
+            "serviceRadiusKm": 10,
+            "deliveryTimeLimitHours": 2 if available else None,
+            "reason": None if available else "outside_service_radius",
+        })
+    except Exception:
+        app.logger.exception("Express availability check failed")
+        return response_error("Unable to check Express Delivery availability", 500)
+
+
+def add_express_delivery_deadline(order):
+    """Call this inside the buyer order-creation handler before saving an order.
+
+    `createdAt` must be set by Firebase on the saved order. This helper records
+    an explicit two-hour SLA marker for order workflows that create orders.
+    """
+    order["expressDelivery"] = True
+    order["deliveryTimeLimitHours"] = 2
+    order["deliveryDueAt"] = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    order["deliverySlaStatus"] = "within_two_hours"
+    return order
 
 # ---------------- Seller dashboard and crops ----------------
 def seller_orders_for(mobile):
