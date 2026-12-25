@@ -290,7 +290,11 @@ def save_seller_profile():
         crops = [sanitize_crop(c, i) for i, c in enumerate(raw_crops)]
         pickup = data.get("pickup")
         if not isinstance(pickup, dict): return response_error("Pickup details are required", 400)
-        pickup_data = {"contactName": clean_text(pickup.get("contactName"), 100), "mobile": normalize_mobile(pickup.get("mobile")), "address": clean_text(pickup.get("address"), 500), "pincode": re.sub(r"\D", "", str(pickup.get("pincode") or ""))}
+        pickup_lat = _coordinate(pickup.get("latitude"), -90, 90)
+        pickup_lng = _coordinate(pickup.get("longitude"), -180, 180)
+        if (pickup_lat is None) != (pickup_lng is None):
+            return response_error("Enter both pickup latitude and longitude", 400)
+        pickup_data = {"contactName": clean_text(pickup.get("contactName"), 100), "mobile": normalize_mobile(pickup.get("mobile")), "address": clean_text(pickup.get("address"), 500), "pincode": re.sub(r"\D", "", str(pickup.get("pincode") or "")), "latitude": pickup_lat, "longitude": pickup_lng}
         if not pickup_data["contactName"] or not pickup_data["mobile"] or not pickup_data["address"] or not re.fullmatch(r"\d{6}", pickup_data["pincode"]):
             return response_error("Enter valid pickup details", 400)
         if data.get("policyAccepted") is not True: return response_error("Please accept all seller policies", 400)
